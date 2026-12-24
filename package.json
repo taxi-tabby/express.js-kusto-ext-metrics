@@ -1,7 +1,6 @@
 {
   "name": "@expressjs-kusto/metrics",
   "version": "0.0.0",
-  "private": true,
   "description": "Prometheus metrics extension for the Express.js-Kusto framework — a /metrics endpoint with per-route latency and error rates.",
   "keywords": [
     "express",
