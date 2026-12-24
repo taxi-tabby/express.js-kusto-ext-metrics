@@ -42,25 +42,33 @@ describe.each(EXPRESS)('request lifecycle on %s', (_name, pkg) => {
         expect((await histogram(t, '/rooms/:id')).count).toBe(5);
     });
 
-    it('measures a streamed response until its end', async () => {
+    it('measures a streamed response from the arrival of the request to its end', async () => {
+        const secondsSince = (start: number) => (performance.now() - start) / 1000;
+        let handling!: number;
         const t = await startApp(
             pkg,
             ({ folder }) =>
                 folder('/stream', (r) =>
                     r.get('/', async (_req, res) => {
+                        const start = performance.now();
+                        await sleep(60);
                         res.write('a');
-                        await sleep(120);
+                        await sleep(60);
+                        handling = secondsSince(start);
                         res.end('b');
                     }),
                 ),
             { buckets: [0.1, 5] },
         );
+        const start = performance.now();
         expect((await t.get('/stream')).text).toBe('ab');
         expect(await t.requests()).toEqual(['GET /stream 200 x1']);
+        const elapsed = secondsSince(start);
         const { count, sum, bounds } = await histogram(t, '/stream');
         expect(count).toBe(1);
-        expect(sum).toBeGreaterThan(0.1);
-        expect(sum).toBeLessThan(3);
+        // Compared with what really passed, because a busy computer can add any delay.
+        expect(sum).toBeGreaterThanOrEqual(handling);
+        expect(sum).toBeLessThanOrEqual(elapsed);
         expect(bounds).toEqual(['0.1', '5', '+Inf']);
     });
 
@@ -72,7 +80,6 @@ describe.each(EXPRESS)('request lifecycle on %s', (_name, pkg) => {
         req.destroy();
         expect(await t.requests()).toEqual(['GET /slow/:id 499 x1']);
         g.release(); // answering after the fact must not count again
-        await sleep(20);
         expect(await t.requests()).toEqual(['GET /slow/:id 499 x1']);
     });
 
@@ -225,7 +232,6 @@ describe.each(EXPRESS)('request lifecycle on %s', (_name, pkg) => {
         for (let i = 0; i < 3; i++) {
             await new Promise((resolve) => http.get({ port: t.port, path: `/rooms/${i}`, agent }, (res) => res.resume().on('end', resolve)));
         }
-        await sleep(20);
         collectGarbage();
         expect(responses[0].deref()).toBeUndefined();
         agent.destroy();
@@ -253,8 +259,7 @@ describe.each(EXPRESS)('request lifecycle on %s', (_name, pkg) => {
             throw new Error('recording failed');
         };
         for (let i = 0; i < 3; i++) expect(await t.get('/rooms/1')).toMatchObject({ status: 200, text: 'ok' });
-        await until(() => t.log.Warn.mock.calls.length > 0);
-        await sleep(20);
+        await until(async () => (await t.inFlight())[0] === 'GET /rooms/:id 0');
         expect(t.log.Warn).toHaveBeenCalledTimes(1);
         expect(await t.inFlight()).toEqual(['GET /rooms/:id 0']);
     });

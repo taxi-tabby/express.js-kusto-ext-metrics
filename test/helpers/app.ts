@@ -101,6 +101,7 @@ export async function startApp(pkg: string, configure: (setup: Setup) => void, o
     });
 
     const server = app.listen(0, '127.0.0.1');
+    server.keepAliveTimeout = 0; // after a long pause this timer would close connections with a request on its way
     await new Promise((resolve) => server.once('listening', resolve));
     const { port } = server.address() as AddressInfo;
     running.push(async () => {
@@ -140,7 +141,8 @@ export async function startApp(pkg: string, configure: (setup: Setup) => void, o
     };
 }
 
-export async function until(condition: () => boolean | Promise<boolean>, timeoutMs = 3000): Promise<void> {
+/** Gives up before Jest does, but not because a busy computer paused for a few seconds. */
+export async function until(condition: () => boolean | Promise<boolean>, timeoutMs = 20_000): Promise<void> {
     const deadline = Date.now() + timeoutMs;
     while (!(await condition())) {
         if (Date.now() > deadline) throw new Error('condition was not met in time');
