@@ -3,6 +3,8 @@ import { Counter, Histogram, metrics } from '../src';
 import { EXPRESS, silentLog, startApp, stopApps, until } from './helpers/app';
 import { parseExposition } from './helpers/exposition';
 
+process.env.NO_DEPRECATION = 'router'; // one test returns a promise-like object on purpose
+
 const ok = (_req: Request, res: Response) => void res.send('ok');
 
 afterEach(stopApps);
@@ -190,6 +192,18 @@ describe.each(EXPRESS)('extension on %s', (_name, pkg) => {
         expect(seen[1]).toBe(seen[0]);
         // Express 4 does not look at promises. Listening there would hide rejections that nobody handles.
         expect(then.mock.calls.length > 0).toBe(pkg !== 'express4');
+    });
+
+    it('leaves promise-like objects alone, because a query builder runs again on every then()', async () => {
+        const then = jest.fn();
+        const t = await startApp(pkg, ({ app }) =>
+            app.use('/orders', (_req, res) => {
+                res.send('ok');
+                return { then } as any;
+            }),
+        );
+        await t.get('/orders');
+        expect(then).toHaveBeenCalledTimes(pkg === 'express4' ? 0 : 1); // the one time is Express itself
     });
 
     it('watches each copy of Express once, however many apps there are', async () => {
