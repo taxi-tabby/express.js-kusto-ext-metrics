@@ -1,3 +1,4 @@
+import * as http from 'http';
 import type { Express, Request, Response } from 'express';
 import { Gauge } from '../src';
 import { EXPRESS, startApp, startedAs, StartOptions, stopApps } from './helpers/app';
@@ -13,6 +14,13 @@ const remotePeer = (app: Express) =>
     void app.use((req, _res, next) => {
         Object.defineProperty(req.socket, 'remoteAddress', { value: '10.0.0.5', configurable: true });
         next();
+    });
+
+/** Unlike `fetch`, this sends the `Host` header it is given. */
+const scrapeStatus = (port: number, headers: http.OutgoingHttpHeaders): Promise<number | undefined> =>
+    new Promise((resolve, reject) => {
+        const request = http.get({ host: '127.0.0.1', port, path: '/metrics', headers, agent: false }, (res) => resolve(res.resume().statusCode));
+        request.on('error', reject);
     });
 
 describe.each(EXPRESS)('metrics endpoint on %s', (_name, pkg) => {
@@ -54,9 +62,26 @@ describe.each(EXPRESS)('metrics endpoint on %s', (_name, pkg) => {
     });
 
     // Behind a proxy or a tunnel on this machine everyone connects from localhost.
-    it.each(['X-Forwarded-For', 'Forwarded', 'X-Real-IP', 'Via'])('refuses in development what came through a proxy (%s)', async (header) => {
+    it.each([
+        ['Forwarded', 'for=203.0.113.7'],
+        ['Via', '1.1 proxy'],
+        ['X-Forwarded-For', '203.0.113.7'],
+        ['X-Forwarded-Host', 'shop.example'],
+        ['X-Forwarded-Proto', 'https'],
+        ['X-Real-IP', '203.0.113.7'],
+        ['CF-Connecting-IP', '203.0.113.7'],
+        ['True-Client-IP', '203.0.113.7'],
+        ['Host', 'shop.example'],
+        ['Host', 'localhost.shop.example:3000'],
+        ['Host', '127.0.0.1.shop.example'],
+    ])('refuses in development what came through a proxy (%s: %s)', async (header, value) => {
         const t = await start();
-        expect((await t.get('/metrics', { headers: { [header]: '203.0.113.7' } })).status).toBe(403);
+        expect(await scrapeStatus(t.port, { [header]: value })).toBe(403);
+    });
+
+    it.each(['localhost', 'LocalHost:3000', '127.0.0.1:80', '[::1]', '[::1]:3000'])('knows the names of this machine (%s)', async (host) => {
+        const t = await start();
+        expect(await scrapeStatus(t.port, { Host: host })).toBe(200);
     });
 
     it.each(['production', 'development'])('requires the token when one is set (%s)', async (env) => {

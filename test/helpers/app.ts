@@ -9,10 +9,16 @@ export const EXPRESS = [
     ['Express 5', 'express'],
 ] as const;
 
+/**
+ * How the core mounts a route folder: `app.use('/rooms/:id', ...middlewares, route)` up to 0.2.10, or as a
+ * router per folder, each inside its parent's, in the version after that.
+ */
+export const LAYOUTS = ['flat', 'nested'] as const;
+
 export interface Setup {
     app: Express;
     express: any;
-    /** What the core does for one route folder: `app.use(pattern, ...middlewares, router)`. */
+    /** Mounts a route folder with its `route.ts` and `middleware.ts`. */
     folder(pattern: any, define: (router: Router) => void, ...middlewares: any[]): void;
 }
 
@@ -40,6 +46,7 @@ export interface StartOptions extends MetricsOptions {
     /** Runs before the extension's `onInit`, like the core's own middleware or an earlier extension. */
     before?: (app: Express) => void;
     extension?: MetricsExtension;
+    layout?: (typeof LAYOUTS)[number];
 }
 
 /** How the server was started. `npm run dev` runs the TypeScript sources; a deployed server runs a build. */
@@ -62,11 +69,13 @@ export async function stopApps(): Promise<void> {
 
 /** Builds an app in the core's order: extension init, middleware and routes, error handler last. */
 export async function startApp(pkg: string, configure: (setup: Setup) => void, options: StartOptions = {}): Promise<TestApp> {
-    const { before, extension: given, ...metricsOptions } = options;
+    const { before, extension: given, layout = 'flat', ...metricsOptions } = options;
     const express = require(pkg);
     const app: Express = express();
     const log = silentLog();
     const extension = given ?? metrics({ defaultMetrics: false, ...metricsOptions });
+
+    const newRouter = (): Router => express.Router({ mergeParams: true });
 
     before?.(app);
     await extension.onInit!({ app, config: {}, registerMiddleware: (mw: RequestHandler) => app.use(mw), log });
@@ -74,9 +83,15 @@ export async function startApp(pkg: string, configure: (setup: Setup) => void, o
         app,
         express,
         folder(pattern, define, ...middlewares) {
-            const router = express.Router({ mergeParams: true });
-            define(router);
-            app.use(pattern, ...middlewares, router);
+            const route = newRouter();
+            define(route);
+            if (layout === 'flat' || typeof pattern !== 'string') return void app.use(pattern, ...middlewares, route);
+            const [top, ...inner] = pattern.slice(1).split('/');
+            let folder = newRouter();
+            if (middlewares.length > 0) folder.use(...middlewares);
+            folder.use('/', route);
+            for (const segment of inner.reverse()) folder = newRouter().use(`/${segment}`, folder);
+            app.use(`/${top}`, folder);
         },
     });
     app.use((err: any, _req: Request, res: Response, next: NextFunction) => {

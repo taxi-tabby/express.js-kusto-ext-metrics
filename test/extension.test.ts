@@ -23,6 +23,7 @@ describe('metrics()', () => {
         [{ path: '/metrics?x' }, /path/],
         [{ path: 5 }, /path/],
         [{ path: '/__kusto/metrics' }, /development monitor/],
+        [{ path: '/__Kusto/Metrics' }, /development monitor/],
         [{ token: 12345 }, /token/],
         [{ allow: '10.0.0.1' }, /allow/],
         [{ prefix: 'my-app' }, /prefix/],
@@ -98,15 +99,38 @@ describe.each(EXPRESS)('extension on %s', (_name, pkg) => {
         expect(await sameExtension.requests()).toEqual(['GET /rooms/:id 200 x2']);
     });
 
-    it('does not count twice when an app is initialised twice', async () => {
+    it('does nothing but warn when an app is initialised twice', async () => {
         const t = await startApp(pkg, withRoute);
-        for (const extension of [t.extension, metrics()]) {
+        for (const extension of [t.extension, metrics({ path: '/second' })]) {
             const log = silentLog();
             await extension.onInit!({ app: t.app, config: {}, registerMiddleware: (mw) => t.app.use(mw), log });
             expect(log.Warn).toHaveBeenCalledTimes(1);
         }
         await t.get('/rooms/1');
         expect(await t.requests()).toEqual(['GET /rooms/:id 200 x1']);
+        expect((await t.get('/second')).status).toBe(404);
+    });
+
+    it('leaves handlers recognisable for code that looks at them', async () => {
+        await startApp(pkg, ({ app, express }) => {
+            const router = express.Router();
+            const sub = express();
+            const mounted = jest.fn();
+            sub.on('mount', mounted);
+            app.use('/a', router).use('/b/:id', sub).use('/c', function named(_err: unknown, _req: unknown, _res: unknown, _next: unknown) {});
+            expect(mounted).toHaveBeenCalledWith(app);
+            expect([sub.mountpath, sub.path()]).toEqual(['/b/:id', '/b/:id']);
+            const [a, , c] = ((app as any)._router ?? (app as any).router).stack.slice(-3).map((layer: any) => layer.handle);
+            expect(a.stack).toBe((router as any).stack);
+            expect([c.name, c.length]).toEqual(['named', 4]);
+        });
+    });
+
+    it('watches each copy of Express once, however many apps there are', async () => {
+        const { app } = await startApp(pkg, withRoute);
+        const { use } = (app as any)._router ?? (app as any).router;
+        await startApp(pkg, withRoute);
+        expect(((app as any)._router ?? (app as any).router).use).toBe(use);
     });
 
     it('returns the app from app.use, as Express does', async () => {

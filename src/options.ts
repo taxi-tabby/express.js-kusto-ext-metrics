@@ -4,7 +4,7 @@ export interface MetricsOptions {
     /** Path of the endpoint. Default: `/metrics`. */
     path?: string;
     /** Token the scraper must send as `Authorization: Bearer <token>`. A blank value counts as missing. */
-    token?: string;
+    token?: string | undefined;
     /** Own access check, for example by address. Only a returned `true` grants access. Combined with `token`, both must pass. */
     allow?: (req: Request) => boolean | Promise<boolean>;
     /** Upper bounds of the duration histogram, in seconds, ascending. Default: 0.005 to 10. */

@@ -1,11 +1,19 @@
 import * as http from 'http';
 import * as net from 'net';
+import { setFlagsFromString } from 'v8';
+import { runInNewContext } from 'vm';
 import type { Request, Response } from 'express';
 import { EXPRESS, startApp, stopApps, TestApp, until } from './helpers/app';
 
 afterEach(stopApps);
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** A full garbage collection, without starting Node with a flag. */
+function collectGarbage(): void {
+    setFlagsFromString('--expose-gc');
+    runInNewContext('gc')();
+}
 
 /** A handler that waits until the test releases it. */
 function gate() {
@@ -73,6 +81,30 @@ describe.each(EXPRESS)('request lifecycle on %s', (_name, pkg) => {
         const req = http.get({ port: t.port, path: '/events' }, (res) => res.once('data', () => req.destroy())).on('error', () => {});
         await until(async () => (await t.requests()).length > 0);
         expect(await t.requests()).toEqual(['GET /events 200 x1']);
+    });
+
+    it('records the status that went out, not one that was set before or after', async () => {
+        const t = await startApp(pkg, ({ folder }) =>
+            folder('/set', (r) => {
+                r.get('/after-send', (_req, res) => {
+                    res.send('ok');
+                    res.statusCode = 500;
+                });
+                r.get('/after-head', (_req, res) => {
+                    res.writeHead(404);
+                    res.statusCode = 200;
+                    res.end();
+                });
+                r.get('/impossible', (_req, res) => {
+                    res.statusCode = 9999;
+                    res.end();
+                });
+            }),
+        );
+        const statuses = [];
+        for (const url of ['/set/after-send', '/set/after-head', '/set/impossible']) statuses.push((await t.get(url)).status);
+        expect(statuses).toEqual([200, 404, 500]);
+        expect(await t.requests()).toEqual(['GET /set/after-head 404 x1', 'GET /set/after-send 200 x1', 'GET /set/impossible 500 x1']);
     });
 
     it('shows in-flight requests by route and returns to zero', async () => {
@@ -150,6 +182,36 @@ describe.each(EXPRESS)('request lifecycle on %s', (_name, pkg) => {
         await new Promise((resolve) => http.get({ port: t.port, path: '/early', agent }, (res) => res.resume().on('end', resolve)));
         await until(() => passedOn === 1);
         expect(await t.requests()).toEqual(['GET unmatched 200 x1']);
+        agent.destroy();
+    });
+
+    it.each(['finish', 'close'])('settles on `%s` alone, as with adapters that call the app without a server', async (event) => {
+        const t = await startApp(pkg, ({ folder }) => folder('/rooms/:id', (r) => r.get('/', (_req, res) => void res.writeHead(200))));
+        const req = Object.assign(new http.IncomingMessage(new net.Socket()), { method: 'GET', url: '/rooms/1' });
+        const res = new http.ServerResponse(req);
+        t.app(req as any, res as any);
+        await until(() => res.headersSent);
+        res.emit(event);
+        res.emit(event);
+        expect(await t.requests()).toEqual(['GET /rooms/:id 200 x1']);
+    });
+
+    it('keeps nothing of a finished request while its connection stays open', async () => {
+        const responses: { deref(): Response | undefined }[] = [];
+        const t = await startApp(pkg, ({ folder }) => folder('/rooms/:id', (r) => r.get('/', (_req, res) => void res.send('ok'))), {
+            before: (app) =>
+                app.use((_req, res, next) => {
+                    responses.push(new (globalThis as any).WeakRef(res));
+                    next();
+                }),
+        });
+        const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+        for (let i = 0; i < 3; i++) {
+            await new Promise((resolve) => http.get({ port: t.port, path: `/rooms/${i}`, agent }, (res) => res.resume().on('end', resolve)));
+        }
+        await sleep(20);
+        collectGarbage();
+        expect(responses[0].deref()).toBeUndefined();
         agent.destroy();
     });
 

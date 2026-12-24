@@ -7,11 +7,13 @@ import type { KustoLog } from './types';
 const METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']);
 
 /** nginx's code for "client closed request": the connection ended before a status was sent. */
-const CONNECTION_CLOSED = '499';
+const CONNECTION_CLOSED = 499;
 
 interface LiveRequest {
     method: string;
     trace: RouteTrace;
+    /** The status that went out. `res.statusCode` can still be changed afterwards. */
+    sentStatus?: number;
 }
 
 interface InFlightSeries {
@@ -79,6 +81,12 @@ export class HttpMetrics {
             open.delete(settle);
             quietly(() => this.record(live, res, (performance.now() - startedAt) / 1000));
         };
+        const { writeHead } = res;
+        res.writeHead = function (this: Response, ...args: any): Response {
+            const result = writeHead.apply(this, args);
+            live.sentStatus = this.statusCode;
+            return result;
+        };
         res.once('finish', settle);
         res.once('close', settle);
         open.add(settle);
@@ -100,10 +108,12 @@ export class HttpMetrics {
         return open;
     }
 
-    private record({ method, trace }: LiveRequest, res: Response, seconds: number): void {
+    private record({ method, trace, sentStatus }: LiveRequest, res: Response, seconds: number): void {
         const route = trace.label;
         this.seriesFor(method, route);
-        const labels = { method, route, status: statusOf(res) };
+        // Without a sent status, the response was either on its way before the request got here, or never sent.
+        const status = sentStatus ?? (res.headersSent ? res.statusCode : CONNECTION_CLOSED);
+        const labels = { method, route, status };
         this.requests.inc(labels);
         this.durations.observe(labels, seconds);
     }
@@ -121,12 +131,6 @@ export class HttpMetrics {
         if (!series) this.inFlight.set(key, (series = { labels: { method, route }, count: 0 }));
         return series;
     }
-}
-
-function statusOf(res: Response): string {
-    if (!res.headersSent) return CONNECTION_CLOSED;
-    const status = res.statusCode;
-    return Number.isInteger(status) && status >= 100 && status <= 599 ? String(status) : 'other';
 }
 
 /** Runs work that must never throw: it is called from the request path and from event listeners. */

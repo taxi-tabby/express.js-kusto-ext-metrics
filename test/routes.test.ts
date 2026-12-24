@@ -1,12 +1,15 @@
-import type { NextFunction, Request, Response } from 'express';
-import { EXPRESS, startApp, stopApps } from './helpers/app';
+import type { NextFunction, Request, RequestHandler, Response } from 'express';
+import { EXPRESS, LAYOUTS, Setup, startApp as start, StartOptions, stopApps } from './helpers/app';
 
 const ok = (_req: Request, res: Response) => void res.send('ok');
 
 afterEach(stopApps);
 
-describe.each(EXPRESS)('route label on %s', (_name, pkg) => {
+const setups = EXPRESS.flatMap(([name, pkg]) => LAYOUTS.map((layout) => [name, layout, pkg] as const));
+
+describe.each(setups)('route label on %s with %s folders', (_name, layout, pkg) => {
     const v4 = pkg === 'express4';
+    const startApp = (_pkg: string, configure: (setup: Setup) => void, options?: StartOptions) => start(pkg, configure, { layout, ...options });
 
     it('reports a folder parameter as its pattern, whatever the URL holds', async () => {
         const t = await startApp(pkg, ({ folder }) => folder('/rooms/:id', (r) => r.get('/', ok)));
@@ -76,9 +79,12 @@ describe.each(EXPRESS)('route label on %s', (_name, pkg) => {
         const t = await startApp(pkg, ({ folder }) => {
             folder('/rooms/:id', (r) => r.get('/', ok), guard);
             folder('/other', (r) => r.get('/', ok), guard);
+            if (!v4) folder('/async', (r) => r.get('/', ok), () => Promise.reject());
         });
-        for (const url of ['/rooms/1', '/rooms/1?deny=1', '/rooms/2?fail=1', '/rooms/2/secret/path?deny=1', '/other?fail=1']) await t.get(url);
+        const urls = ['/rooms/1', '/rooms/1?deny=1', '/rooms/2?fail=1', '/rooms/2/secret/path?deny=1', '/other?fail=1', ...(v4 ? [] : ['/async'])];
+        for (const url of urls) await t.get(url);
         expect(await t.requests()).toEqual([
+            ...(v4 ? [] : ['GET /async 500 x1']),
             'GET /other 500 x1',
             'GET /rooms/:id 200 x1',
             'GET /rooms/:id 401 x1',
@@ -139,17 +145,98 @@ describe.each(EXPRESS)('route label on %s', (_name, pkg) => {
         expect(await t.requests()).toEqual(['GET /admin/:tenant/users/:id 200 x2', 'GET /assets/* 200 x2', 'GET /healthz 200 x1']);
     });
 
-    it('marks the unknown part of a router nested inside a route file with *', async () => {
+    it('follows routers inside a route file', async () => {
         const t = await startApp(pkg, ({ express, folder }) => {
-            const nested = express.Router();
-            nested.get('/detail', ok);
-            nested.get('/fail', () => {
+            const seats = express.Router();
+            seats.get('/detail', ok);
+            seats.get('/fail', () => {
                 throw new Error('boom');
             });
-            folder('/rooms/:id', (r) => r.use('/seats/:seat', nested));
+            const rows = express.Router().use('/seats/:seat', seats);
+            folder('/rooms/:id', (r) => r.use(express.Router().use('/rows/:row', rows)));
         });
-        for (const url of ['/rooms/1/seats/2/detail', '/rooms/3/seats/4/detail', '/rooms/5/seats/6/fail']) await t.get(url);
-        expect(await t.requests()).toEqual(['GET /rooms/:id/*/detail 200 x2', 'GET /rooms/:id/*/fail 500 x1']);
+        for (const url of ['/rooms/1/rows/2/seats/3/detail', '/rooms/4/rows/5/seats/6/detail', '/rooms/7/rows/8/seats/9/fail']) await t.get(url);
+        expect(await t.requests()).toEqual([
+            'GET /rooms/:id/rows/:row/seats/:seat/detail 200 x2',
+            'GET /rooms/:id/rows/:row/seats/:seat/fail 500 x1',
+        ]);
+    });
+
+    it('keeps following a request that an app inside a route file passes on', async () => {
+        const t = await startApp(pkg, ({ express, folder }) =>
+            folder('/rooms/:id', (r) => {
+                r.use(express().get('/panel', ok));
+                r.get('/detail', ok);
+            }),
+        );
+        for (const url of ['/rooms/1/panel', '/rooms/1/detail']) await t.get(url);
+        expect(await t.requests()).toEqual(['GET /rooms/:id/detail 200 x1', 'GET /rooms/:id/panel 200 x1']);
+    });
+
+    it('labels what the root folder has mounted at a path', async () => {
+        const t = await startApp(pkg, ({ folder }) =>
+            folder('/', (r) => {
+                r.use('/assets', (req, res, next) => (req.url.startsWith('/missing') ? next() : void res.send('file')));
+                r.use('/api', (_req, res) => void res.status(502).send('upstream is down'));
+                r.all(v4 ? '*' : '/{*notFound}', (_req, res) => void res.status(404).send('Not found'));
+            }),
+        );
+        for (const url of ['/assets/a.css', '/assets/missing.css', '/api/x', '/api']) await t.get(url);
+        expect(await t.requests()).toEqual(['GET /api 502 x1', 'GET /api/* 502 x1', 'GET /assets/* 200 x1', 'GET unmatched 404 x1']);
+    });
+
+    it('marks the mounts of a router it has not watched with *', async () => {
+        // From another copy of Express, or put together before the extension was loaded.
+        let Router: any;
+        jest.isolateModules(() => ({ Router } = require(pkg)));
+        const unwatched = Router().use('/seats/:seat', Router().get('/detail', ok));
+        const t = await startApp(pkg, ({ folder }) => folder('/rooms/:id', (r) => r.use(unwatched)));
+        for (const url of ['/rooms/1/seats/2/detail', '/rooms/3/seats/4/detail']) await t.get(url);
+        expect(await t.requests()).toEqual(['GET /rooms/:id/*/detail 200 x2']);
+    });
+
+    const failing: Record<string, RequestHandler> = {
+        throws: () => {
+            throw new Error('boom');
+        },
+        'calls next(error)': (_req, _res, next) => next(new Error('boom')),
+        ...(!v4 && { rejects: () => Promise.reject(new Error('boom')) }),
+    };
+    it.each(Object.entries(failing))('forgets the mounts of a failure that an error handler recovers from (%s)', async (_how, fail) => {
+        const recover = (_err: unknown, _req: Request, _res: Response, next: NextFunction) => next();
+        const t = await startApp(pkg, ({ app, express }) => {
+            const rooms = express.Router();
+            rooms.use('/:any/folder', fail);
+            rooms.use('/:any/route', fail);
+            rooms.use(express.Router().use('/:any/router', fail));
+            rooms.use(recover);
+            rooms.get('/:id/route', ok);
+            rooms.use('/:id', express.Router().get(['/folder', '/router'], ok));
+            app.use('/rooms', rooms);
+            // The next mount has the same `req.baseUrl` as the one that failed.
+            app.use(express.Router().use('/seat:letter', fail));
+            app.use(recover);
+            app.use('/seats', ok);
+            app.use('/halls', express.Router().use('/:any', fail).use(recover));
+        });
+        for (const url of ['/rooms/1/folder', '/rooms/2/route', '/rooms/3/router', '/seats', '/halls/1']) await t.get(url);
+        expect(await t.requests()).toEqual([
+            'GET /rooms/:id(/folder|/router) 200 x2',
+            'GET /rooms/:id/route 200 x1',
+            'GET /seats 200 x1',
+            'GET unmatched 404 x1',
+        ]);
+    });
+
+    it('bounds the label of a router that contains itself', async () => {
+        const t = await startApp(pkg, ({ app, express }) => {
+            const tree = express.Router();
+            tree.get('/', ok);
+            tree.use('/child/:n', tree);
+            app.use('/tree', tree);
+        });
+        for (const url of ['/tree', '/tree/child/1', '/tree/child/1/child/2/child/3']) await t.get(url);
+        expect(await t.requests()).toEqual(['GET /tree 200 x1', 'GET /tree/child/:n 200 x2']);
     });
 
     it('accepts every path form that Express accepts', async () => {
@@ -160,24 +247,35 @@ describe.each(EXPRESS)('route label on %s', (_name, pkg) => {
         });
         for (const url of ['/a/1/one', '/a/2/two', '/b/3/one', '/re-12/n34']) await t.get(url);
         expect(await t.requests()).toEqual([
+            'GET (/a/:x|/b/:y)(/one|/two) 200 x3',
             String.raw`GET /^\/re-(\d+)//^\/n(\d+)$/ 200 x1`,
-            'GET /a/:x(/one|/two) 200 x2',
-            'GET /b/:y(/one|/two) 200 x1',
         ]);
     });
 
-    it('keeps the label of the route that responded when it also calls next()', async () => {
-        const t = await startApp(pkg, ({ folder }) => {
-            folder('/rooms/:id', (r) =>
-                r.get('/', (_req, res, next) => {
-                    res.send('ok');
-                    next();
-                }),
-            );
-            folder('/rooms/:other', () => {}, (_req: Request, _res: Response, next: NextFunction) => next());
+    it('keeps the label of what responded when it also calls next()', async () => {
+        const respondAndGoOn = (_req: Request, res: Response, next: NextFunction) => {
+            res.send('ok');
+            next();
+        };
+        const t = await startApp(pkg, ({ app, folder }) => {
+            folder('/rooms/:id', (r) => r.get('/', respondAndGoOn));
+            app.get('/health/:id', respondAndGoOn);
+            app.get('/health/:other', () => {});
+            app.use('/files/:id', respondAndGoOn);
+            app.use('/files/:other', () => {});
+            app.use('/assets', respondAndGoOn);
         });
-        await t.get('/rooms/1');
-        expect(await t.requests()).toEqual(['GET /rooms/:id 200 x1']);
+        for (const url of ['/rooms/1', '/health/1', '/files/1', '/assets/x.js']) await t.get(url);
+        expect(await t.requests()).toEqual(['GET /assets/* 200 x1', 'GET /files/:id 200 x1', 'GET /health/:id 200 x1', 'GET /rooms/:id 200 x1']);
+    });
+
+    it("takes next('route') and next('router') for leaving, not for failing", async () => {
+        const t = await startApp(pkg, ({ app, express }) => {
+            app.use(express.Router().use('/skip/:how', (req: Request, _res: Response, next: NextFunction) => next(req.params.how)));
+            app.use(ok);
+        });
+        for (const how of ['route', 'router']) await t.get(`/skip/${how}`);
+        expect(await t.requests()).toEqual(['GET unmatched 200 x2']);
     });
 
     it('does not blame a folder for an error raised after leaving it', async () => {
@@ -206,7 +304,8 @@ describe.each(EXPRESS)('route label on %s', (_name, pkg) => {
     it('survives a malformed URL', async () => {
         const t = await startApp(pkg, ({ folder }) => folder('/rooms/:id', (r) => r.get('/', ok)));
         expect((await t.get('/rooms/%zz')).status).toBe(400);
-        expect(await t.requests()).toEqual(['GET unmatched 400 x1']);
+        // Nested, the request is already inside `rooms` when Express decodes the next part.
+        expect(await t.requests()).toEqual([layout === 'flat' ? 'GET unmatched 400 x1' : 'GET /rooms/* 400 x1']);
     });
 
     it('bounds the method label', async () => {
@@ -217,23 +316,28 @@ describe.each(EXPRESS)('route label on %s', (_name, pkg) => {
         );
     });
 
-    it('leaves req.route usable for the application', async () => {
+    it('leaves req.route as the application knows it', async () => {
         const seen: unknown[] = [];
-        const t = await startApp(pkg, ({ app, folder }) => {
-            app.use((req, res, next) => {
-                seen.push(req.route);
-                res.on('finish', () => seen.push(req.route.path));
-                next();
-            });
-            folder('/rooms/:id', (r) =>
-                r.get('/x', (req, res) => {
-                    seen.push(req.route.path, 'route' in req, req.baseUrl);
-                    res.send('ok');
-                }),
-            );
-        });
+        const look = (req: Request) => seen.push([req.route?.path, { ...req }.route?.path]);
+        const t = await startApp(
+            pkg,
+            ({ app, folder }) => {
+                app.use((req, res, next) => {
+                    look(req);
+                    res.on('finish', () => look(req));
+                    next();
+                });
+                folder('/rooms/:id', (r) =>
+                    r.get('/x', (req, res) => {
+                        look(req);
+                        res.send('ok');
+                    }),
+                );
+            },
+            { before: (app) => app.get('/rooms/:any/x', (_req, _res, next) => next()) },
+        );
         await t.get('/rooms/1/x');
         await t.requests();
-        expect(seen).toEqual([undefined, '/x', true, '/rooms/1', '/x']);
+        expect(seen).toEqual([['/rooms/:any/x', '/rooms/:any/x'], ['/x', '/x'], ['/x', '/x']]);
     });
 });

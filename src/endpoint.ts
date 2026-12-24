@@ -100,11 +100,31 @@ function digest(value: string): Buffer {
     return createHash('sha256').update(value).digest();
 }
 
+const LOOPBACK_ADDRESSES = ['127.0.0.1', '::1', '::ffff:127.0.0.1'];
+const LOOPBACK_HOST = /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i;
+
+/** What proxies and tunnels add to a request. */
+const FORWARDING_HEADERS = [
+    'forwarded',
+    'via',
+    'x-forwarded-for',
+    'x-forwarded-host',
+    'x-forwarded-proto',
+    'x-real-ip',
+    'cf-connecting-ip',
+    'true-client-ip',
+];
+
 /**
- * Looks at the socket, not at `req.ip`, which can come from a header the client sends. Through a proxy or a
- * tunnel on this machine everyone has a local address, but those say that they forwarded the request.
+ * Looks at the socket, not at `req.ip`, which can come from a header the client sends.
+ *
+ * Through a proxy or a tunnel on this machine everyone has a local address. Most of them add a header or pass on the
+ * public host name, but a bare `proxy_pass` of nginx does neither. This is for development, no substitute for a token.
  */
 function isLocal({ socket, headers }: Request): boolean {
-    const forwarded = headers['x-forwarded-for'] ?? headers.forwarded ?? headers['x-real-ip'] ?? headers.via;
-    return forwarded === undefined && ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(socket.remoteAddress ?? '');
+    return (
+        LOOPBACK_ADDRESSES.includes(socket.remoteAddress ?? '') &&
+        LOOPBACK_HOST.test(headers.host ?? '') &&
+        !FORWARDING_HEADERS.some((name) => name in headers)
+    );
 }

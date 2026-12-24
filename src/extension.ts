@@ -1,8 +1,9 @@
+import type { Express } from 'express';
 import { collectDefaultMetrics, Registry } from '@prometheus-io/client';
 import { MetricsEndpoint, Protection, protectionFor } from './endpoint';
 import { HttpMetrics } from './httpMetrics';
 import { MetricsOptions, ResolvedOptions, resolveOptions } from './options';
-import { trackRoutes } from './routeTracker';
+import { trackMounts } from './routeTracker';
 import type { KustoExtension, KustoExtensionInitContext, KustoLog } from './types';
 
 export interface MetricsExtension extends KustoExtension {
@@ -42,14 +43,25 @@ export function metrics(options: MetricsOptions = {}): MetricsExtension {
             // Before the request timer, so that scrapes are not measured.
             app.get(path, new MetricsEndpoint(registry, resolved, protection, log).handler);
             registerMiddleware(http.middleware(log));
-            trackRoutes(app, (pattern) => {
-                if (pattern.toLowerCase() === path.toLowerCase()) {
-                    log.Warn(`[kusto-metrics] the route folder ${pattern} is hidden by the metrics endpoint; set \`path\` to move the endpoint`);
-                }
-            });
+            trackMounts(app);
+            warnAboutHiddenFolder(app, path, log);
             announce(log, resolved, protection);
         },
     };
+}
+
+/**
+ * The endpoint comes before the routes, so a route folder with the same path no longer gets its GET requests.
+ * This only notices folders that are mounted on the app itself: since core 0.2.11 deeper ones are inside their parent.
+ */
+function warnAboutHiddenFolder(app: Express, path: string, log: KustoLog): void {
+    const use: (...args: any[]) => Express = app.use;
+    app.use = function (this: Express, ...args: any[]): Express {
+        if (typeof args[0] === 'string' && args[0].toLowerCase() === path.toLowerCase()) {
+            log.Warn(`[kusto-metrics] GET ${args[0]} goes to the metrics endpoint, not to the route folder; set \`path\` to move the endpoint`);
+        }
+        return use.apply(this, args);
+    } as Express['use'];
 }
 
 function announce(log: KustoLog, { path, tokenBlank }: ResolvedOptions, protection: Protection): void {

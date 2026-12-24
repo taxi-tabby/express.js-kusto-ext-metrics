@@ -51,23 +51,31 @@ curl -H "Authorization: Bearer $METRICS_TOKEN" http://localhost:3000/metrics
 
 They reveal your routes, traffic and process details, so the endpoint is closed until you protect it.
 
-| | While developing (`npm run dev`) | Any other server, such as a build |
+| | In development | On any other server |
 |---|---|---|
 | `token`, `allow` or both are set | all of them must pass | all of them must pass |
 | neither is set | localhost only | `404`, with a warning at boot |
 | `token` is passed but blank | localhost only, or what `allow` decides | `404`, with a warning at boot, even if `allow` is set |
 
+"In development" means that the server runs from its TypeScript sources with `NODE_ENV=development`. That is `npm run dev`,
+but also `npm start` if your `.env` says so, as the framework's template does. A build never counts as development.
+
+> **Set a token before you put a development server behind a proxy.** Through a proxy on the same machine, everyone looks
+> like localhost. Requests that carry a forwarding header or ask for another host name are refused, but a bare
+> `proxy_pass` of nginx sends neither.
+
 - **`token`** is accepted only as `Authorization: Bearer <token>`, never in the URL, where it would end up in logs.
   It is compared in constant time. A wrong token gets `401`.
 - **`allow`** receives the Express request and must return `true`, or a promise of it. Anything else gets `403`. If
   it throws, access is denied and the error is logged.
-- A build is never treated as development, even if its `.env` still says `NODE_ENV=development`.
 - The endpoint runs before the project's own middleware, so an app-wide login neither protects nor blocks it.
 
 To allow by address, look at the connection:
 
 ```ts
-export default metrics({ allow: (req) => req.socket.remoteAddress === '10.0.0.5' });
+const prometheus = ['10.0.0.5', '::ffff:10.0.0.5']; // the second form is what a server that also listens on IPv6 sees
+
+export default metrics({ allow: (req) => prometheus.includes(req.socket.remoteAddress ?? '') });
 ```
 
 Do not use `req.ip` for this unless a proxy always sits in front of the server. With `TRUST_PROXY` on, a client that
@@ -87,9 +95,12 @@ connects directly can choose it by sending `X-Forwarded-For`.
 | What happened | Label |
 |---|---|
 | A route answered or failed | its pattern: `/rooms/:id`, `/files/*path` |
-| Something else in the folder answered or failed: `middleware.ts`, `STATIC()`, a proxy | the folder: `/rooms/:id`, or `/rooms/:id/*` for a deeper URL |
-| Nothing matched, `NOTFOUND()` answered, or app-wide middleware answered first | `unmatched` |
-| The route is in a router of your own, mounted on a path inside a route file | `/rooms/:id/*/detail`: Express does not reveal the middle part |
+| Something else that belongs to a path did: `middleware.ts` or `STATIC()` of a folder, a proxy | that path: `/rooms/:id`, or `/rooms/:id/*` for a deeper URL |
+| Something without a path did: app-wide middleware, `STATIC()` of the root folder | `unmatched` |
+| Nothing matched, or `NOTFOUND()` answered | `unmatched` |
+
+If a route passes a request on with `next()`, the request keeps that route's label until another route, or something else
+that belongs to a path, takes it.
 
 **`method`** is `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE` or `OPTIONS`, and `OTHER` for anything else.
 
@@ -135,7 +146,7 @@ is a new time series.
 
 | Option | Default | |
 |---|---|---|
-| `path` | `/metrics` | Path of the endpoint. |
+| `path` | `/metrics` | Path of the endpoint. A route folder with the same path no longer gets its `GET` requests. |
 | `token` | | See [Who can read the metrics](#who-can-read-the-metrics). |
 | `allow` | | `(req) => boolean \| Promise<boolean>` |
 | `buckets` | `0.005` to `10` in 11 steps | Upper bounds of the duration histogram, in seconds, ascending. |
@@ -188,6 +199,9 @@ time; while the dashboard is open, its polling shows up here as a route of its o
   the framework serves them first.
 - **Extensions load in file name order.** Requests that an earlier extension answers are not counted. If that matters, name
   this file so that it comes first, for example `00-metrics.ts`.
+- **Patterns come from watching `use()`** on Express's routers. A mount that could not be watched, for example inside a
+  router from another copy of Express, appears as `*`. In a router's `stack`, handlers with a path are proxies of your
+  functions.
 - **One process, one set of numbers.** With Node.js cluster or PM2 cluster mode every worker counts for itself, and a
   scrape reaches only one of them. Give each process its own port and scrape them all. The same goes for several servers
   behind a load balancer.
