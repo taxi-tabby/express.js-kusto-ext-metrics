@@ -1,6 +1,6 @@
-import type { Request, Response } from 'express';
+import type { NextFunction, Request, Response } from 'express';
 import { Counter, Histogram, metrics } from '../src';
-import { EXPRESS, silentLog, startApp, stopApps } from './helpers/app';
+import { EXPRESS, silentLog, startApp, stopApps, until } from './helpers/app';
 import { parseExposition } from './helpers/exposition';
 
 const ok = (_req: Request, res: Response) => void res.send('ok');
@@ -124,6 +124,72 @@ describe.each(EXPRESS)('extension on %s', (_name, pkg) => {
             expect(a.stack).toBe((router as any).stack);
             expect([c.name, c.length]).toEqual(['named', 4]);
         });
+    });
+
+    it('gives handlers the `next` that is also `req.next`, as Express does', async () => {
+        const seen: [string, boolean][] = [];
+        const look = (name: string) => (req: Request, _res: Response, next: NextFunction) => {
+            seen.push([name, req.next === next]);
+            next();
+        };
+        const t = await startApp(pkg, ({ app, express }) => {
+            app.use('/a', look('in a mount'), express.Router().use('/b', look('deeper')).use(look('back in the router')));
+            app.use(look('after next()'));
+            app.use('/a', () => {
+                throw new Error('boom');
+            });
+            app.use((_err: unknown, req: Request, res: Response, next: NextFunction) => look('after an error')(req, res, next));
+            app.use(look('after the recovery'));
+        });
+        await t.get('/a/b');
+        expect(seen).toEqual(
+            ['in a mount', 'deeper', 'back in the router', 'after next()', 'after an error', 'after the recovery'].map((name) => [name, true]),
+        );
+    });
+
+    it('leaves `req.next` alone when a handler fails after it has passed the request on', async () => {
+        const seen: boolean[] = [];
+        const t = await startApp(pkg, ({ app, express }) => {
+            const failsLate = (_req: Request, _res: Response, next: NextFunction) => {
+                next();
+                throw new Error('too late');
+            };
+            const slow = async (req: Request, _res: Response, next: NextFunction) => {
+                await new Promise((resolve) => setTimeout(resolve, 5));
+                seen.push(req.next === next);
+            };
+            app.use('/a', failsLate, express.Router().use(slow));
+        });
+        await t.get('/a');
+        await until(() => seen.length > 0);
+        expect(seen).toEqual([true]);
+    });
+
+    it('hands Express the very promise that a handler returned', async () => {
+        const seen: unknown[] = [];
+        let then!: jest.SpyInstance;
+        const t = await startApp(pkg, ({ app }) => {
+            app.use('/orders', (_req, res) => {
+                const mail: any = Promise.reject(new Error('mail server is down'));
+                mail.catch(() => {}); // dealt with; Jest fails a test that leaves a rejection unhandled
+                then = jest.spyOn(mail, 'then');
+                seen.push(mail);
+                res.send('ok');
+                return mail;
+            });
+            const layer = ((app as any)._router ?? (app as any).router).stack.at(-1);
+            const { handle } = layer;
+            layer.handle = (...args: unknown[]) => {
+                const result = handle(...args);
+                seen.push(result);
+                return result;
+            };
+        });
+        await t.get('/orders');
+        expect(seen).toHaveLength(2);
+        expect(seen[1]).toBe(seen[0]);
+        // Express 4 does not look at promises. Listening there would hide rejections that nobody handles.
+        expect(then.mock.calls.length > 0).toBe(pkg !== 'express4');
     });
 
     it('watches each copy of Express once, however many apps there are', async () => {

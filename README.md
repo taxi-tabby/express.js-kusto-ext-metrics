@@ -206,7 +206,12 @@ time; while the dashboard is open, its polling shows up here as a route of its o
   scrape reaches only one of them. Give each process its own port and scrape them all. The same goes for several servers
   behind a load balancer.
 - **Streams count when they end.** Long downloads and server-sent events are in flight until then and land in the highest
-  buckets, so leave those routes out of latency queries. WebSocket traffic is not measured.
+  buckets, so leave those routes out of latency queries.
+- **Of a WebSocket, only the opening request is measured**, and only if it passes through Express. Connections of
+  [`@expressjs-kusto/socket`](https://github.com/taxi-tabby/express.js-kusto-ext-socket) count as `101` when they open.
+  With `express-ws` nobody answers that request: it is in flight until the connection closes and then counts as `499`,
+  under a route of its own that ends in `/.websocket`. Libraries that attach to the server itself, such as Socket.IO, are
+  not seen.
 - **Series add up.** Each combination of method, route and status takes one series for the counter and 14 for the
   histogram. Pass fewer `buckets` if you have many routes.
 

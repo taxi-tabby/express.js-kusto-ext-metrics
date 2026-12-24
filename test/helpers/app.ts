@@ -86,7 +86,8 @@ export async function startApp(pkg: string, configure: (setup: Setup) => void, o
             const route = newRouter();
             define(route);
             if (layout === 'flat' || typeof pattern !== 'string') return void app.use(pattern, ...middlewares, route);
-            const [top, ...inner] = pattern.slice(1).split('/');
+            // A wildcard would leave nothing to match for a folder inside it, so the two are mounted as one path.
+            const [top, ...inner] = pattern.slice(1).split(/(?<!\*[^/]*)\//);
             let folder = newRouter();
             if (middlewares.length > 0) folder.use(...middlewares);
             folder.use('/', route);

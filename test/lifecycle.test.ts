@@ -196,6 +196,22 @@ describe.each(EXPRESS)('request lifecycle on %s', (_name, pkg) => {
         expect(await t.requests()).toEqual(['GET /rooms/:id 200 x1']);
     });
 
+    it('records the outcome of a WebSocket handshake that is reported on the response', async () => {
+        // The library that takes the connection answers it past `res`, so no header is ever sent there.
+        const t = await startApp(pkg, ({ folder }) =>
+            folder('/rooms/:id', (r) =>
+                r.get('/', (req, res) => {
+                    res.statusCode = Number(req.query.status);
+                    res.emit('finish');
+                    res.emit('close');
+                    req.socket.destroy();
+                }),
+            ),
+        );
+        for (const status of [101, 503]) await t.get(`/rooms/1?status=${status}`).catch(() => {});
+        expect(await t.requests()).toEqual(['GET /rooms/:id 101 x1', 'GET /rooms/:id 503 x1']);
+    });
+
     it('keeps nothing of a finished request while its connection stays open', async () => {
         const responses: { deref(): Response | undefined }[] = [];
         const t = await startApp(pkg, ({ folder }) => folder('/rooms/:id', (r) => r.get('/', (_req, res) => void res.send('ok'))), {

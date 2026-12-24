@@ -1,3 +1,4 @@
+import * as http from 'http';
 import type { NextFunction, Request, RequestHandler, Response } from 'express';
 import { EXPRESS, LAYOUTS, Setup, startApp as start, StartOptions, stopApps } from './helpers/app';
 
@@ -9,16 +10,16 @@ const setups = EXPRESS.flatMap(([name, pkg]) => LAYOUTS.map((layout) => [name, l
 
 describe.each(setups)('route label on %s with %s folders', (_name, layout, pkg) => {
     const v4 = pkg === 'express4';
-    const startApp = (_pkg: string, configure: (setup: Setup) => void, options?: StartOptions) => start(pkg, configure, { layout, ...options });
+    const startApp = (configure: (setup: Setup) => void, options?: StartOptions) => start(pkg, configure, { layout, ...options });
 
     it('reports a folder parameter as its pattern, whatever the URL holds', async () => {
-        const t = await startApp(pkg, ({ folder }) => folder('/rooms/:id', (r) => r.get('/', ok)));
+        const t = await startApp(({ folder }) => folder('/rooms/:id', (r) => r.get('/', ok)));
         for (const url of ['/rooms/42', '/rooms/43', '/rooms/lobby?x=1', '/rooms/%ED%95%9C']) await t.get(url);
         expect(await t.requests()).toEqual(['GET /rooms/:id 200 x4']);
     });
 
     it('joins nested folders, slug routes and the root route', async () => {
-        const t = await startApp(pkg, ({ folder }) => {
+        const t = await startApp(({ folder }) => {
             folder('/rooms/:id/messages/:messageId', (r) => r.get('/', ok));
             folder('/rooms', (r) => {
                 r.get('/:id', ok);
@@ -36,21 +37,24 @@ describe.each(setups)('route label on %s with %s folders', (_name, layout, pkg) 
     });
 
     it('does not split a route by letter case or a trailing slash', async () => {
-        const t = await startApp(pkg, ({ folder }) => folder('/rooms', (r) => r.get('/list', ok)));
+        const t = await startApp(({ folder }) => folder('/rooms', (r) => r.get('/list', ok)));
         for (const url of ['/rooms/list', '/ROOMS/list', '/rOoMs/LIST', '/rooms/list/']) await t.get(url);
         expect(await t.requests()).toEqual(['GET /rooms/list 200 x4']);
     });
 
     it('keeps a wildcard folder as one pattern', async () => {
         const pattern = v4 ? '/files/:path*' : '/files/*path';
-        const t = await startApp(pkg, ({ folder }) => folder(pattern, (r) => r.get('/', ok)));
+        const t = await startApp(({ folder }) => {
+            folder(`${pattern}/info`, (r) => r.get('/', ok));
+            folder(pattern, (r) => r.get('/', ok));
+        });
         // On Express 4 a mount with this pattern takes at most two segments.
-        for (const url of ['/files/a', v4 ? '/files/a/b.txt' : '/files/a/b/c.txt']) await t.get(url);
-        expect(await t.requests()).toEqual([`GET ${pattern} 200 x2`]);
+        for (const url of ['/files/a', v4 ? '/files/a/b.txt' : '/files/a/b/c.txt', '/files/a/b/info']) await t.get(url);
+        expect(await t.requests()).toEqual([`GET ${pattern} 200 x2`, `GET ${pattern}/info 200 x1`]);
     });
 
     it('keeps a failing route under its own label', async () => {
-        const t = await startApp(pkg, ({ folder }) => {
+        const t = await startApp(({ folder }) => {
             folder('/rooms/:id', (r) => {
                 r.get('/throw', () => {
                     throw new Error('boom');
@@ -76,7 +80,7 @@ describe.each(setups)('route label on %s with %s folders', (_name, layout, pkg) 
             if (req.query.deny) return void res.status(401).end();
             next(req.query.fail ? new Error('guard is down') : undefined);
         };
-        const t = await startApp(pkg, ({ folder }) => {
+        const t = await startApp(({ folder }) => {
             folder('/rooms/:id', (r) => r.get('/', ok), guard);
             folder('/other', (r) => r.get('/', ok), guard);
             if (!v4) folder('/async', (r) => r.get('/', ok), () => Promise.reject());
@@ -94,7 +98,7 @@ describe.each(setups)('route label on %s with %s folders', (_name, layout, pkg) 
     });
 
     it('puts every unmatched request under one label', async () => {
-        const t = await startApp(pkg, ({ folder }) => folder('/rooms/:id', (r) => r.get('/', ok), (_q: Request, _s: Response, next: NextFunction) => next()));
+        const t = await startApp(({ folder }) => folder('/rooms/:id', (r) => r.get('/', ok), (_q: Request, _s: Response, next: NextFunction) => next()));
         for (let i = 0; i < 20; i++) await t.get(`/${Math.random().toString(36)}/${i}`);
         for (const url of ['/rooms/1/nope', '/rooms/2/nope/deeper', '/']) await t.get(url);
         expect(await t.requests()).toEqual(['GET unmatched 404 x23']);
@@ -104,7 +108,7 @@ describe.each(setups)('route label on %s with %s folders', (_name, layout, pkg) 
         const notFound = v4 ? '*' : '/{*notFound}';
         const wildcard = v4 ? '*' : '/*wildcard';
         const answer404 = (_req: Request, res: Response) => void res.status(404).send('Not found');
-        const t = await startApp(pkg, ({ folder }) => {
+        const t = await startApp(({ folder }) => {
             folder('/rooms/:id', (r) => {
                 r.get('/', ok);
                 r.all(notFound, answer404);
@@ -121,7 +125,7 @@ describe.each(setups)('route label on %s with %s folders', (_name, layout, pkg) 
     });
 
     it('credits the folder that answered when several match the URL', async () => {
-        const t = await startApp(pkg, ({ folder }) => {
+        const t = await startApp(({ folder }) => {
             folder('/rooms/:roomIdentifier', (r) => r.post('/', ok));
             folder('/rooms/special', (r) => {
                 r.get('/', (_req, _res, next) => next());
@@ -133,8 +137,19 @@ describe.each(setups)('route label on %s with %s folders', (_name, layout, pkg) 
         expect(await t.requests()).toEqual(['GET /rooms/:id 200 x2', 'GET /rooms/special/own 200 x1']);
     });
 
+    it('credits the folder that takes over from a route that passed the request on', async () => {
+        const pass = (_req: Request, _res: Response, next: NextFunction) => next();
+        const deny = (_req: Request, res: Response) => void res.status(403).end();
+        const t = await startApp(({ folder }) => {
+            folder('/rooms/:id', (r) => r.get('/', pass));
+            folder('/:any/vip', (r) => r.get('/', ok), deny);
+        });
+        await t.get('/rooms/vip');
+        expect(await t.requests()).toEqual(['GET /:any/vip 403 x1']);
+    });
+
     it('reports routes and routers attached to the app itself', async () => {
-        const t = await startApp(pkg, ({ app, express }) => {
+        const t = await startApp(({ app, express }) => {
             app.get('/healthz', ok);
             const sub = express();
             sub.get('/users/:id', ok);
@@ -146,7 +161,7 @@ describe.each(setups)('route label on %s with %s folders', (_name, layout, pkg) 
     });
 
     it('follows routers inside a route file', async () => {
-        const t = await startApp(pkg, ({ express, folder }) => {
+        const t = await startApp(({ express, folder }) => {
             const seats = express.Router();
             seats.get('/detail', ok);
             seats.get('/fail', () => {
@@ -163,7 +178,7 @@ describe.each(setups)('route label on %s with %s folders', (_name, layout, pkg) 
     });
 
     it('keeps following a request that an app inside a route file passes on', async () => {
-        const t = await startApp(pkg, ({ express, folder }) =>
+        const t = await startApp(({ express, folder }) =>
             folder('/rooms/:id', (r) => {
                 r.use(express().get('/panel', ok));
                 r.get('/detail', ok);
@@ -174,7 +189,7 @@ describe.each(setups)('route label on %s with %s folders', (_name, layout, pkg) 
     });
 
     it('labels what the root folder has mounted at a path', async () => {
-        const t = await startApp(pkg, ({ folder }) =>
+        const t = await startApp(({ folder }) =>
             folder('/', (r) => {
                 r.use('/assets', (req, res, next) => (req.url.startsWith('/missing') ? next() : void res.send('file')));
                 r.use('/api', (_req, res) => void res.status(502).send('upstream is down'));
@@ -190,7 +205,7 @@ describe.each(setups)('route label on %s with %s folders', (_name, layout, pkg) 
         let Router: any;
         jest.isolateModules(() => ({ Router } = require(pkg)));
         const unwatched = Router().use('/seats/:seat', Router().get('/detail', ok));
-        const t = await startApp(pkg, ({ folder }) => folder('/rooms/:id', (r) => r.use(unwatched)));
+        const t = await startApp(({ folder }) => folder('/rooms/:id', (r) => r.use(unwatched)));
         for (const url of ['/rooms/1/seats/2/detail', '/rooms/3/seats/4/detail']) await t.get(url);
         expect(await t.requests()).toEqual(['GET /rooms/:id/*/detail 200 x2']);
     });
@@ -204,7 +219,7 @@ describe.each(setups)('route label on %s with %s folders', (_name, layout, pkg) 
     };
     it.each(Object.entries(failing))('forgets the mounts of a failure that an error handler recovers from (%s)', async (_how, fail) => {
         const recover = (_err: unknown, _req: Request, _res: Response, next: NextFunction) => next();
-        const t = await startApp(pkg, ({ app, express }) => {
+        const t = await startApp(({ app, express }) => {
             const rooms = express.Router();
             rooms.use('/:any/folder', fail);
             rooms.use('/:any/route', fail);
@@ -228,8 +243,21 @@ describe.each(setups)('route label on %s with %s folders', (_name, layout, pkg) 
         ]);
     });
 
+    it('follows a request that res.sendFile() passes on', async () => {
+        // When it fails it calls `req.next`, not the `next` that the handler got.
+        const t = await startApp(({ app }) => {
+            app.use('/files', (_req, res) => res.sendFile(__dirname)); // a folder, so Express looks further
+            app.get('/files/:name', ok);
+            app.use('/pages', (_req, res) => res.sendFile(`${__dirname}/missing.html`));
+            app.use((_err: unknown, _req: Request, _res: Response, next: NextFunction) => next());
+            app.get('/pages/:name', ok);
+        });
+        for (const url of ['/files/a', '/pages/a']) await t.get(url);
+        expect(await t.requests()).toEqual(['GET /files/:name 200 x1', 'GET /pages/:name 200 x1']);
+    });
+
     it('bounds the label of a router that contains itself', async () => {
-        const t = await startApp(pkg, ({ app, express }) => {
+        const t = await startApp(({ app, express }) => {
             const tree = express.Router();
             tree.get('/', ok);
             tree.use('/child/:n', tree);
@@ -240,7 +268,7 @@ describe.each(setups)('route label on %s with %s folders', (_name, layout, pkg) 
     });
 
     it('accepts every path form that Express accepts', async () => {
-        const t = await startApp(pkg, ({ app, folder }) => {
+        const t = await startApp(({ app, folder }) => {
             folder(['/a/:x', ['/b/:y']], (r) => r.get(['/one', '/two'], ok));
             folder(/^\/re-(\d+)/, (r) => r.get(/^\/n(\d+)$/, ok));
             app.use([(_req: Request, _res: Response, next: NextFunction) => next()]);
@@ -252,12 +280,43 @@ describe.each(setups)('route label on %s with %s folders', (_name, layout, pkg) 
         ]);
     });
 
+    it('accepts handlers in arrays, as a router does', async () => {
+        const pass = (_req: Request, _res: Response, next: NextFunction) => next();
+        const t = await startApp(({ app, express }) => {
+            // app.use() flattens its arrays first, a router gets them as they are.
+            app.use(express.Router().use('/a/:id', [pass, [pass, ok]]).use([pass], [ok]));
+        });
+        for (const url of ['/a/1', '/b']) await t.get(url);
+        expect(await t.requests()).toEqual(['GET /a/:id 200 x1', 'GET unmatched 200 x1']);
+    });
+
+    it('reads a request line that holds the full URL', async () => {
+        const guard = (req: Request, res: Response, next: NextFunction) => (req.path === '/open' ? next() : void res.status(401).end());
+        const t = await startApp(({ folder }) => folder('/rooms/:id', (r) => r.get('/open', ok), guard));
+        for (const rest of ['', '/', '?x=/1', '/seats', '/open']) {
+            const path = `http://example.com/rooms/1${rest}`; // what a client sends that takes the server for a proxy
+            await new Promise((resolve) => http.get({ port: t.port, path }, (res) => res.resume().on('end', resolve)));
+        }
+        expect(await t.requests()).toEqual(['GET /rooms/:id 401 x3', 'GET /rooms/:id/* 401 x1', 'GET /rooms/:id/open 200 x1']);
+    });
+
+    it('ignores what the application itself puts on req.route', async () => {
+        const t = await startApp(({ app }) =>
+            app.use('/own', (req, res) => {
+                req.route = { path: req.path };
+                res.send(req.route.path);
+            }),
+        );
+        expect((await t.get('/own/secret')).text).toBe('/secret');
+        expect(await t.requests()).toEqual(['GET /own/* 200 x1']);
+    });
+
     it('keeps the label of what responded when it also calls next()', async () => {
         const respondAndGoOn = (_req: Request, res: Response, next: NextFunction) => {
             res.send('ok');
             next();
         };
-        const t = await startApp(pkg, ({ app, folder }) => {
+        const t = await startApp(({ app, folder }) => {
             folder('/rooms/:id', (r) => r.get('/', respondAndGoOn));
             app.get('/health/:id', respondAndGoOn);
             app.get('/health/:other', () => {});
@@ -270,7 +329,7 @@ describe.each(setups)('route label on %s with %s folders', (_name, layout, pkg) 
     });
 
     it("takes next('route') and next('router') for leaving, not for failing", async () => {
-        const t = await startApp(pkg, ({ app, express }) => {
+        const t = await startApp(({ app, express }) => {
             app.use(express.Router().use('/skip/:how', (req: Request, _res: Response, next: NextFunction) => next(req.params.how)));
             app.use(ok);
         });
@@ -279,7 +338,7 @@ describe.each(setups)('route label on %s with %s folders', (_name, layout, pkg) 
     });
 
     it('does not blame a folder for an error raised after leaving it', async () => {
-        const t = await startApp(pkg, ({ app, folder }) => {
+        const t = await startApp(({ app, folder }) => {
             folder('/rooms/:id', (r) => r.get('/', ok));
             app.use((_req, _res, next) => next(Object.assign(new Error('no such page'), { status: 404 })));
         });
@@ -288,7 +347,7 @@ describe.each(setups)('route label on %s with %s folders', (_name, layout, pkg) 
     });
 
     it('counts a request once when the app hands it back to itself', async () => {
-        const t = await startApp(pkg, ({ app, folder }) => {
+        const t = await startApp(({ app, folder }) => {
             folder('/old/:id', (r) =>
                 r.get('/', (req, res, next) => {
                     req.url = '/rooms/1';
@@ -302,14 +361,14 @@ describe.each(setups)('route label on %s with %s folders', (_name, layout, pkg) 
     });
 
     it('survives a malformed URL', async () => {
-        const t = await startApp(pkg, ({ folder }) => folder('/rooms/:id', (r) => r.get('/', ok)));
+        const t = await startApp(({ folder }) => folder('/rooms/:id', (r) => r.get('/', ok)));
         expect((await t.get('/rooms/%zz')).status).toBe(400);
         // Nested, the request is already inside `rooms` when Express decodes the next part.
         expect(await t.requests()).toEqual([layout === 'flat' ? 'GET unmatched 400 x1' : 'GET /rooms/* 400 x1']);
     });
 
     it('bounds the method label', async () => {
-        const t = await startApp(pkg, ({ folder }) => folder('/rooms/:id', (r) => r.all('/', ok)));
+        const t = await startApp(({ folder }) => folder('/rooms/:id', (r) => r.all('/', ok)));
         for (const method of ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'PROPFIND', 'PURGE', 'LOCK']) await t.get('/rooms/1', { method });
         expect(await t.requests()).toEqual(
             ['DELETE', 'GET', 'HEAD', 'PATCH', 'POST', 'PUT'].map((method) => `${method} /rooms/:id 200 x1`).concat('OTHER /rooms/:id 200 x3').sort(),
@@ -320,7 +379,6 @@ describe.each(setups)('route label on %s with %s folders', (_name, layout, pkg) 
         const seen: unknown[] = [];
         const look = (req: Request) => seen.push([req.route?.path, { ...req }.route?.path]);
         const t = await startApp(
-            pkg,
             ({ app, folder }) => {
                 app.use((req, res, next) => {
                     look(req);

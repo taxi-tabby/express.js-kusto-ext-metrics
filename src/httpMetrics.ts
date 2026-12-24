@@ -87,7 +87,11 @@ export class HttpMetrics {
             live.sentStatus = this.statusCode;
             return result;
         };
-        res.once('finish', settle);
+        res.once('finish', () => {
+            // A WebSocket library answers the handshake past `res` and at best reports the outcome here.
+            live.sentStatus ??= res.statusCode;
+            settle();
+        });
         res.once('close', settle);
         open.add(settle);
         this.live.add(live);

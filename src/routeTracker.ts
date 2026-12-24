@@ -9,6 +9,7 @@ const ROUTE = Symbol('kusto-metrics.route');
 interface MatchedRoute {
     path?: unknown;
     methods?: { _all?: boolean };
+    stack?: unknown[];
 }
 
 type TracedRequest = Request & { [TRACE]?: RouteTrace; [ROUTE]?: MatchedRoute };
@@ -65,7 +66,7 @@ export class RouteTrace {
     get label(): string {
         const { mount, matched } = this.failedAt ?? this.position;
         // Inside a mount where no route has matched: its own middleware answered or failed.
-        if (mount && matched?.mount !== mount) return patternOf(mount) + (/^\/?(\?|$)/.test(mount.url) ? '' : '/*');
+        if (mount && matched?.mount !== mount) return patternOf(mount) + (hasPath(mount.url) ? '/*' : '');
         if (!matched || isNotFoundRoute(matched.route)) return UNMATCHED;
         return basePatternOf(matched) + describePath(matched.route.path) || '/';
     }
@@ -94,7 +95,8 @@ const RECORDED_ROUTE: PropertyDescriptor & ThisType<TracedRequest> = {
     },
     set(route: MatchedRoute | undefined) {
         this[ROUTE] = route;
-        if (route && !this.res?.headersSent) this[TRACE]?.match(route, this.baseUrl || '');
+        // Routes of Express have a stack. Anything else comes from the app, and could bring real URL values into a label.
+        if (Array.isArray(route?.stack) && !this.res?.headersSent) this[TRACE]?.match(route, this.baseUrl || '');
     },
 };
 
@@ -142,26 +144,37 @@ function insideMount(router: object, path: unknown, handler: unknown): unknown {
             // Once the response has started its label is final: handlers may still call next() afterwards.
             if (!req?.[TRACE] || res.headersSent) return Reflect.apply(target, self, args);
             const exit = req[TRACE].enter(router, path, req.baseUrl, req.url);
+            const { next: outerNext } = req;
             const leave = (error: unknown): void => {
+                if (req.next === goOn) req.next = outerNext;
                 if (!res.headersSent) exit(Boolean(error) && error !== 'route' && error !== 'router');
             };
             const goOn = (error?: any): void => {
                 leave(error);
                 next(error);
             };
+            req.next = goOn; // res.render() and res.sendFile() call this one when they fail
             try {
                 const result = Reflect.apply(target, self, [req, res, goOn, ...rest]);
-                if (!(result instanceof Promise)) return result;
-                return result.catch((error) => {
-                    leave(error || true); // for Express a rejection is a failure even without a reason
-                    throw error;
-                });
+                if (result instanceof Promise && !ignoresPromises(router)) {
+                    // Runs before Express hears of it. For Express a rejection is a failure even without a reason.
+                    result.catch((error) => leave(error || true));
+                }
+                return result;
             } catch (error) {
                 leave(error);
                 throw error;
             }
         },
     });
+}
+
+/**
+ * Whether this is a router of Express 4, the only one with this method. It does not look at what handlers return, and
+ * listening to a promise there would hide a rejection that nobody handles.
+ */
+function ignoresPromises(router: object): boolean {
+    return 'process_params' in router;
 }
 
 /** The path argument of a `use()` call, found the way Express finds it. */
@@ -185,6 +198,11 @@ function basePatternOf({ baseUrl, mount }: Match): string {
     const known = mount ? patternOf(mount) : '';
     // A router that was put together before this extension was loaded has mounts that nobody saw.
     return baseUrl === (mount?.baseUrl ?? '') ? known : `${known}/*`;
+}
+
+/** Whether anything is left of a URL inside a mount. It starts with a host if the request line held the full URL. */
+function hasPath(url: string): boolean {
+    return !/^(\w+:\/\/[^/?]*)?\/?(\?|$)/.test(url);
 }
 
 /** Paths that `router.NOTFOUND()` registers: core 0.2.9 and later (Express 5), and older ones (Express 4). */
