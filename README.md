@@ -27,6 +27,9 @@ cannot grow the number of time series.
 npm install @expressjs-kusto/metrics
 ```
 
+Until it is on npm, build the package yourself: in a clone of this repository run `npm install`, `npm run build` and
+`npm pack`, then `npm install <path to the .tgz>` in your project.
+
 Create `src/app/extensions/metrics.ts`:
 
 ```ts
